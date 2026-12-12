@@ -202,10 +202,8 @@ impl Index {
     /// Todos os documentos, os mais novos primeiro.
     pub fn list(&self) -> Result<Vec<Document>, RagError> {
         let mut statement = self.conn.prepare(LIST_DOCUMENTS)?;
-        let documents = statement
-            .query_map([], Self::row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(documents)
+        let rows = statement.query_map([], Self::row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(RagError::from)
     }
 
     /// Um documento, se existe.
@@ -321,5 +319,26 @@ impl Index {
     /// Os trechos mais relevantes para a pergunta (só de documentos prontos), até `limit`.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<search::Hit>, RagError> {
         search::search(&self.conn, query, limit)
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::State;
+
+    #[test]
+    fn every_state_reads_back_from_its_text() {
+        for state in [
+            State::Pending,
+            State::Indexing,
+            State::Ready,
+            State::NoText,
+            State::Protected,
+            State::Corrupted,
+            State::TooLarge,
+        ] {
+            assert_eq!(State::parse(state.as_str()), state);
+        }
+        assert_eq!(State::parse("desconhecido"), State::Pending);
     }
 }
