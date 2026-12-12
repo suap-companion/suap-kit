@@ -6,7 +6,7 @@ Este repositório **nunca contém dados do SUAP**: só código.
 
 | Crate | O que faz |
 | --- | --- |
-| `suap-core` | Cliente do SUAP: login, sessão (cookies), configuração por perfil, diretórios do app (`AppPaths`). |
+| `suap-core` | Cliente do SUAP: login (com código de MFA e detecção de captcha), sessão (cookies), configuração por perfil, diretórios do app (`AppPaths`). |
 | `suap-rag` | Documentos de apoio: importa TXT/Markdown/PDF, divide em trechos e indexa num SQLite local (FTS5/BM25), retomável por página. |
 | `suap-sync` | Blocos da sincronização cifrada: criptografia (XChaCha20-Poly1305), guarda da chave (keyring, arquivo, variável), backends (pasta, S3/R2 com SigV4) e trava de instância única. O documento sincronizado e sua mescla ficam em cada aplicativo. |
 

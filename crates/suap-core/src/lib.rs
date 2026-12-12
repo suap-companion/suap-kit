@@ -24,6 +24,8 @@ const ARCHIVE_FILE: &str = "archive.json";
 const SNOOZE_FILE: &str = "snooze.json";
 const CONFIG_DIR_IN_HOME: [&str; 2] = [".config", "suap"];
 const LOGIN_PATH: &str = "/accounts/login/";
+const CAPTCHA_CHECK_PATH: &str = "comum/login_exige_captcha";
+const TWO_FACTOR_CHECK_PATH: &str = "comum/login_exige_duplo_fator";
 
 /// Name of the program when [`set_app_name`] was never called (the first user of this crate).
 pub const DEFAULT_APP_NAME: &str = "chamados";
@@ -480,9 +482,7 @@ impl SessionStore {
             )) else {
                 continue;
             };
-            if store.insert_raw(&cookie, url).is_ok() {
-                kept += 1;
-            }
+            kept += usize::from(store.insert_raw(&cookie, url).is_ok());
         }
         Ok(kept)
     }
@@ -541,6 +541,28 @@ impl SuapClient {
     }
 
     pub async fn login(&self, username: &str, password: &str) -> Result<(), SuapError> {
+        self.login_with_code(username, password, None).await
+    }
+
+    /// Logs in like [`SuapClient::login`], also sending `code` (the authenticator's verification
+    /// code) when the account has two-factor authentication.
+    ///
+    /// Before posting, asks SUAP (the same endpoints its login page uses) whether this user must
+    /// solve a captcha, which fails with [`SuapError::CaptchaRequired`], or must send a code, which
+    /// fails with [`SuapError::TwoFactorRequired`] when `code` is `None`. Neither posts the
+    /// password, so they do not count as failed attempts.
+    pub async fn login_with_code(
+        &self,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<(), SuapError> {
+        if self.login_requires(CAPTCHA_CHECK_PATH, username).await {
+            return Err(SuapError::CaptchaRequired);
+        }
+        if code.is_none() && self.login_requires(TWO_FACTOR_CHECK_PATH, username).await {
+            return Err(SuapError::TwoFactorRequired);
+        }
         let login_url = self.base_url.join(LOGIN_PATH)?;
         let page = self.client.get(login_url.clone()).send().await?;
         if !page.status().is_success() {
@@ -555,6 +577,7 @@ impl SuapClient {
                 ("username", username),
                 ("password", password),
                 ("csrfmiddlewaretoken", csrf.as_str()),
+                ("auth_code", code.unwrap_or_default()),
                 ("next", "/"),
             ])
             .header("Referer", self.base_url.as_str())
@@ -567,6 +590,19 @@ impl SuapClient {
             return Err(SuapError::AuthenticationFailed);
         }
         self.session.save().await
+    }
+
+    /// Whether SUAP answers `OK` at `check` for `username` (one of the login page's checks). Any
+    /// failure, such as an older SUAP without the endpoint, counts as "not required".
+    async fn login_requires(&self, check: &str, username: &str) -> bool {
+        self.check_login(check, username).await.unwrap_or(false)
+    }
+
+    async fn check_login(&self, check: &str, username: &str) -> Result<bool, SuapError> {
+        let user: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
+        let url = self.base_url.join(&format!("/{check}/{user}/"))?;
+        let response = self.client.get(url).send().await?;
+        Ok(response.status().is_success() && response.text().await?.trim() == "OK")
     }
 
     /// Adopts the session of a browser (the app's login WebView) from its `Cookie` header, replacing
@@ -706,6 +742,10 @@ pub enum SuapError {
     NotAuthenticated,
     #[error("SUAP authentication failed")]
     AuthenticationFailed,
+    #[error("SUAP requires a captcha for this user: log in once in a browser")]
+    CaptchaRequired,
+    #[error("SUAP requires the two-factor verification code for this user")]
+    TwoFactorRequired,
     #[error("SUAP transport error: {0}")]
     Transport(String),
     #[error("SUAP parsing error: {0}")]
@@ -1144,6 +1184,110 @@ mod tests {
             client.login("u", "p").await,
             Err(SuapError::AuthenticationFailed)
         ));
+    }
+
+    async fn mount_check(server: &MockServer, check: &str, body: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{check}/2080882/")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_login_post(server: &MockServer, with_code: Option<&str>) {
+        let form = match with_code {
+            Some(code) => format!("auth_code={code}"),
+            None => "auth_code=&".to_owned(),
+        };
+        Mock::given(method("POST"))
+            .and(path(LOGIN_PATH))
+            .and(wiremock::matchers::body_string_contains(form))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/"))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn login_stops_when_captcha_is_required() {
+        let server = MockServer::start().await;
+        mount_check(&server, CAPTCHA_CHECK_PATH, "OK").await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(302))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (_dir, paths) = paths();
+        let client = SuapClient::open(&paths, &config_for(&server)).unwrap();
+        let result = client.login_with_code("2080882", "p", Some("123456")).await;
+        assert!(matches!(result, Err(SuapError::CaptchaRequired)));
+    }
+
+    #[tokio::test]
+    async fn login_without_code_stops_when_two_factor_is_required() {
+        let server = MockServer::start().await;
+        mount_check(&server, CAPTCHA_CHECK_PATH, "NOK").await;
+        mount_check(
+            &server,
+            TWO_FACTOR_CHECK_PATH,
+            " OK
+",
+        )
+        .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(302))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (_dir, paths) = paths();
+        let client = SuapClient::open(&paths, &config_for(&server)).unwrap();
+        let result = client.login("2080882", "p").await;
+        assert!(matches!(result, Err(SuapError::TwoFactorRequired)));
+    }
+
+    #[tokio::test]
+    async fn login_sends_the_verification_code() {
+        let server = MockServer::start().await;
+        mount_check(&server, TWO_FACTOR_CHECK_PATH, "OK").await;
+        mount_login_page(&server).await;
+        mount_login_post(&server, Some("654321")).await;
+        let (_dir, paths) = paths();
+        let client = SuapClient::open(&paths, &config_for(&server)).unwrap();
+        client
+            .login_with_code("2080882", "p", Some("654321"))
+            .await
+            .unwrap();
+        assert!(client.is_authenticated().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn login_without_two_factor_sends_an_empty_code() {
+        let server = MockServer::start().await;
+        mount_check(&server, TWO_FACTOR_CHECK_PATH, "NOK").await;
+        mount_login_page(&server).await;
+        mount_login_post(&server, None).await;
+        let (_dir, paths) = paths();
+        let client = SuapClient::open(&paths, &config_for(&server)).unwrap();
+        client.login("2080882", "p").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_checks_escape_the_username() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/comum/login_exige_captcha/a%2Fb+c/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("OK"))
+            .mount(&server)
+            .await;
+        let (_dir, paths) = paths();
+        let client = SuapClient::open(&paths, &config_for(&server)).unwrap();
+        let result = client.login("a/b c", "p").await;
+        assert!(matches!(result, Err(SuapError::CaptchaRequired)));
     }
 
     #[tokio::test]

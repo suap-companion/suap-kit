@@ -111,9 +111,7 @@ pub(crate) fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec
     let mut hits = Vec::new();
     for row in rows {
         let hit = row?;
-        if covered(&terms, &hit.text) >= needed {
-            hits.push(hit);
-        }
+        hits.extend(Some(hit).filter(|hit| covered(&terms, &hit.text) >= needed));
     }
     hits.truncate(limit);
     Ok(hits)
